@@ -13,6 +13,44 @@ const list = (extra) => wrap(async (req, res) => {
   const [rows, total] = await Promise.all([prisma.followup.findMany({ where, skip, take, orderBy: { dueAt: "asc" }, include: { lead: { select: { id: true, customerName: true, company: true, phone: true } }, staff: { select: { id: true, name: true } } } }), prisma.followup.count({ where })]);
   ok(res, rows, { page: p, pageSize: size, total });
 });
+
+async function syncFollowupToMobileCalendar({ lead, staffId, followup }) {
+  const webhookUrl = process.env.FOLLOWUP_CALENDAR_WEBHOOK_URL;
+  const secret = process.env.FOLLOWUP_CALENDAR_SECRET || "neosolaris_followup_2026";
+  if (!webhookUrl) return;
+
+  try {
+    const targetUserId = lead.currentOwnerId || staffId;
+    const staff = targetUserId
+      ? await prisma.user.findUnique({
+          where: { id: targetUserId },
+          select: { email: true, name: true },
+        })
+      : null;
+
+    if (!staff?.email) return;
+
+    await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        token: secret,
+        staffEmail: staff.email,
+        staffName: staff.name,
+        customerName: lead.customerName,
+        phone: lead.phone,
+        company: lead.company || "",
+        requirement: lead.requirement || "",
+        type: followup.type,
+        note: followup.note || "",
+        dueAt: followup.dueAt.toISOString(),
+      }),
+    });
+  } catch (err) {
+    console.error("Google Calendar reminder sync failed:", err?.message || err);
+  }
+}
+
 r.get("/today", list((n) => { const s = new Date(n); s.setHours(0, 0, 0, 0); return { status: "PENDING", dueAt: { gte: s, lt: new Date(s.getTime() + 86400000) } }; }));
 r.get("/upcoming", list((n) => { const s = new Date(n); s.setHours(0, 0, 0, 0); const next = new Date(s.getTime() + 86400000); return { status: "PENDING", dueAt: { gte: next } }; }));
 r.get("/pending", list(() => ({ status: "PENDING" })));
@@ -28,6 +66,10 @@ r.post("/", wrap(async (req, res) => {
     await tx.lead.update({ where: { id: lead.id }, data: { nextFollowupAt: next.dueAt } });
     return created;
   });
+
+  // Trigger Google Calendar event + mobile alarm for the assigned Sales Person
+  syncFollowupToMobileCalendar({ lead, staffId: req.user.id, followup: f });
+
   await emitLead("followup:created", lead, { followupId: f.id });
   ok(res, f, undefined, 201);
 }));
