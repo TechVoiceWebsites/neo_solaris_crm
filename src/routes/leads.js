@@ -562,6 +562,54 @@ r.patch("/:id/validity", wrap(async (req, res) => {
   ok(res, updated);
 }));
 
+
+// UPDATE Lost Reason (required for leads already in the Lost stage)
+r.patch("/:id/lost-reason", wrap(async (req, res) => {
+  const lead = await getLeadOr404(req.user, req.params.id);
+  const { reason } = parse(
+    z.object({
+      reason: z.string().trim().min(1, "Lost reason is required").max(300),
+    }),
+    req.body
+  );
+
+  const currentStage = lead.stageId
+    ? await prisma.pipelineStage.findUnique({ where: { id: lead.stageId } })
+    : null;
+
+  if (lead.status !== "LOST" && !currentStage?.isLost &&
+      (currentStage?.name || "").trim().toLowerCase() !== "lost") {
+    throw new ApiError(409, "Lost reason can only be updated for a Lost lead");
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const row = await tx.lead.update({
+      where: { id: lead.id },
+      data: { lostReason: reason },
+    });
+
+    await audit(
+      tx,
+      req.user.id,
+      "lead.lost_reason.update",
+      "lead",
+      lead.id,
+      { from: lead.lostReason || "", to: reason }
+    );
+
+    return row;
+  });
+
+  invalidateLeadCaches();
+  try {
+    await emitLead("lead:updated", updated);
+  } catch (socketError) {
+    console.error("Lost reason saved, but lead update event failed:", socketError?.message || socketError);
+  }
+
+  ok(res, updated);
+}));
+
 // UPDATE Lead
 
 r.put("/:id", wrap(async (req, res) => {
