@@ -50,7 +50,20 @@ r.post("/:code/leads", wrap(async (req, res) => {
   let processed = 0;
   let duplicates = 0;
 
-  for (const item of items) {
+  for (let item of items) {
+    if (ad.fetchLead) {
+      try {
+        item = await ad.fetchLead(item);
+      } catch (err) {
+        await log("FAILED", {
+          externalId: item?.entry?.[0]?.changes?.[0]?.value?.leadgen_id || `meta_err_${Date.now()}`,
+          error: err.message,
+        });
+        if (items.length === 1) throw new ApiError(502, err.message);
+        continue;
+      }
+    }
+
     const n = ad.normalize(item);
     const v = leadInput.safeParse(n.data);
 
@@ -101,7 +114,7 @@ r.post("/import/bulk", authenticate, requireRole("ADMIN"), wrap(async (req, res)
   for (const row of rows) {
     const v = leadInput.safeParse({
       customerName: row.customerName || row.name,
-      phone: row.phone ? String(row.phone).replace(/\s+/g, "").trim() : "",
+      phone: row.phone ? String(row.phone).replace(/\D/g, "").slice(-10) : "",
       email: row.email || "",
       company: row.company || "",
       city: row.city || "",

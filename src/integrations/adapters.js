@@ -7,7 +7,15 @@ const hmacOk = (secret, raw, sig) => {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 };
 
-const cleanPhone = (phone) => (phone ? String(phone).replace(/\s+/g, "").trim() : "");
+// Strips +91, 91, spaces, hyphens and keeps the last 10 digits for Indian mobile numbers
+const cleanPhone = (phone) => {
+  if (!phone) return "";
+  const digits = String(phone).replace(/\D/g, "");
+  if (digits.length > 10 && digits.startsWith("91")) {
+    return digits.slice(-10);
+  }
+  return digits.slice(-10);
+};
 
 export const adapters = {
   WEBSITE: {
@@ -32,18 +40,14 @@ export const adapters = {
 
   INDIAMART: {
     name: "IndiaMART",
-    // Email Webhook secret OR Official CRM Key edhu irundhaalum configured = true nu kaattum
     configured: () =>
       !!(process.env.INDIAMART_WEBHOOK_SECRET || process.env.INDIAMART_CRM_KEY),
     needs: "Gmail Auto-Forwarding Webhook Secret (No API key required)",
     verify: (req) => {
-      // 1. Check Email-to-Webhook Secret (No API Key Mode)
       const emailSecret = process.env.INDIAMART_WEBHOOK_SECRET;
       if (emailSecret && req.headers["x-webhook-secret"] === emailSecret) {
         return true;
       }
-
-      // 2. Fallback: Official IndiaMART API Key (if added later)
       const apiKey = process.env.INDIAMART_CRM_KEY;
       if (
         apiKey &&
@@ -51,11 +55,9 @@ export const adapters = {
       ) {
         return true;
       }
-
       return false;
     },
     normalize: (b) => {
-      // Handle both Official IndiaMART API payload & Gmail Apps Script Email payload
       const item = Array.isArray(b.RESPONSE) ? b.RESPONSE[0] : b;
       return {
         externalId:
@@ -106,9 +108,48 @@ export const adapters = {
   META: {
     name: "Facebook / Instagram",
     configured: () => !!process.env.META_APP_SECRET,
-    needs: "Meta app, Lead Ads webhook subscription and app secret",
+    needs: "Meta app, Lead Ads webhook subscription, app secret and page access token",
     verify: (req) =>
       hmacOk(process.env.META_APP_SECRET, req.rawBody, req.headers["x-hub-signature-256"]),
+
+    // Fetch real customer fields from Meta Graph API using leadgen_id
+    fetchLead: async (payload) => {
+      const value = payload?.entry?.[0]?.changes?.[0]?.value;
+      const leadgenId = value?.leadgen_id || payload?.leadgen_id;
+      const pageToken = process.env.META_PAGE_ACCESS_TOKEN;
+
+      if (!leadgenId || !pageToken) return payload;
+
+      const url = `https://graph.facebook.com/v21.0/${leadgenId}?fields=id,created_time,field_data,ad_name,campaign_name,form_id&access_token=${pageToken}`;
+      const res = await fetch(url);
+      const json = await res.json();
+
+      if (!res.ok || json.error) {
+        throw new Error(json?.error?.message || "Failed to fetch Meta lead details");
+      }
+
+      const fields = {};
+      for (const f of json.field_data || []) {
+        const key = String(f.name || "").toLowerCase();
+        const val = Array.isArray(f.values) ? f.values[0] : "";
+        fields[key] = val;
+      }
+
+      return {
+        leadgen_id: json.id || leadgenId,
+        full_name: fields.full_name || fields.name || "Social Media Lead",
+        phone_number: fields.phone_number || fields.phone || fields.mobile || "",
+        email: fields.email || "",
+        company_name: fields.company_name || fields.company || "",
+        city: fields.city || fields.location || "",
+        campaign_name: json.campaign_name || json.ad_name || "Meta Lead Ad",
+        message: Object.entries(fields)
+          .filter(([k]) => !["full_name", "name", "phone_number", "phone", "mobile", "email", "city"].includes(k))
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(" | "),
+      };
+    },
+
     normalize: (b) => ({
       externalId: b.leadgen_id || `meta_${Date.now()}`,
       data: {
